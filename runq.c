@@ -16,7 +16,9 @@
 
 // ----------------------------------------------------------------------------
 // Globals
-int GS = 0; // group size global for quantization of the weights
+// Qwen3-0.6B checkpoints are exported with a quantization group size of 64.
+// Keeping it a compile-time constant lets the compiler vectorize the int8 matmul.
+#define GS 64
 
 // Maximum input prompt buffer size
 #define PROMPT_BUFFER_SIZE 32768
@@ -240,7 +242,7 @@ void read_checkpoint(char *checkpoint, Config *config, TransformerWeights* weigh
     if (ctx_length != 0 && ctx_length <= config->seq_len)
         config->seq_len = ctx_length;
 
-    GS = config->group_size; // set as global, as it will be used in many places
+    if (config->group_size != GS) { fprintf(stderr, "Checkpoint %s uses group size %d, need %d\n", checkpoint, config->group_size, GS); exit(EXIT_FAILURE); }
 
     void *weights_ptr = ((char *)*data) + 256; // skip the header (256 bytes)
     memory_map_weights(weights, config, weights_ptr);
@@ -316,13 +318,15 @@ void matmul(float *xout, QuantizedTensor *x, QuantizedTensor *w, int n, int d) {
         float val = 0;
         int in = i * n;
 
-        // do the matmul in groups of GS
-        for (int j = 0; j <= n - GS; j += GS) {
+        // walk the scale arrays instead of dividing by GS for every group
+        float *xs = x->s;
+        float *ws = w->s + i * (n / GS);
+        for (int j = 0; j <= n - GS; j += GS, xs++, ws++) {
             int32_t ival = 0;
             for (int k = 0; k < GS; k++)
                 ival += x->q[j + k] * w->q[in + j + k];
 
-            val += ((float) ival) * w->s[(in + j) / GS] * x->s[j / GS];
+            val += ((float) ival) * (*ws) * (*xs);
         }
 
         xout[i] = val;
@@ -480,6 +484,51 @@ typedef struct {
     char system_prompt_template[1024];
 } Tokenizer;
 
+// Qwen3-0.6B has a 151936-entry vocabulary; a linear scan per BPE merge is
+// far too slow, so look tokens up in an open-addressed hash table instead.
+typedef struct {
+    char **keys;
+    int *values;
+    int capacity;
+} VocabHash;
+
+static VocabHash vocab_hash = {0};
+
+static unsigned int hash_string(const char *str) {
+    unsigned int h = 2166136261u;
+    while (*str) { h ^= (unsigned char)*str++; h *= 16777619u; }
+    return h;
+}
+
+static void build_vocab_hash(char **vocab, int vocab_size) {
+    int capacity = 1;
+    while (capacity < vocab_size * 2) capacity <<= 1;
+    vocab_hash.keys = (char **)calloc(capacity, sizeof(char *));
+    vocab_hash.values = (int *)malloc(capacity * sizeof(int));
+    memset(vocab_hash.values, 0xff, capacity * sizeof(int));
+    vocab_hash.capacity = capacity;
+    for (int i = 0; i < vocab_size; i++) {
+        unsigned int h = hash_string(vocab[i]) & (capacity - 1);
+        while (vocab_hash.values[h] != -1) {
+            if (!strcmp(vocab[i], vocab_hash.keys[h])) break; // keep the first index
+            h = (h + 1) & (capacity - 1);
+        }
+        if (vocab_hash.values[h] == -1) {
+            vocab_hash.keys[h] = vocab[i];
+            vocab_hash.values[h] = i;
+        }
+    }
+}
+
+static int hash_lookup(const char *str) {
+    unsigned int h = hash_string(str) & (vocab_hash.capacity - 1);
+    while (vocab_hash.values[h] != -1) {
+        if (!strcmp(str, vocab_hash.keys[h])) return vocab_hash.values[h];
+        h = (h + 1) & (vocab_hash.capacity - 1);
+    }
+    return -1;
+}
+
 void load_prompt_template(char *checkpoint_path, char *out_template, int with_system_prompt, int enable_thinking) {
     char prompt_path[1024];
 
@@ -529,6 +578,8 @@ void build_tokenizer(Tokenizer *t, char *checkpoint_path, int vocab_size, int en
     }
     fclose(file);
 
+    build_vocab_hash(t->vocab, vocab_size);
+
     load_prompt_template(checkpoint_path, t->prompt_template, 0, enable_thinking);
     load_prompt_template(checkpoint_path, t->system_prompt_template, 1, enable_thinking);
 }
@@ -537,6 +588,9 @@ void free_tokenizer(Tokenizer *t) {
     for (int i = 0; i < t->vocab_size; i++) { free(t->vocab[i]); }
     free(t->vocab);
     free(t->merge_scores);
+    free(vocab_hash.keys);
+    free(vocab_hash.values);
+    vocab_hash.capacity = 0;
 }
 
 char *decode(Tokenizer *t, int token) {
@@ -545,6 +599,7 @@ char *decode(Tokenizer *t, int token) {
 
 int str_lookup(char *str, char **vocab, int vocab_size) {
     // find a match for str in vocab, return its index or -1 if not found
+    if (vocab_hash.capacity) return hash_lookup(str);
     for (int i = 0; i < vocab_size; i++)
         if (!strcmp(str, vocab[i]))
             return i;

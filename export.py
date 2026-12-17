@@ -33,15 +33,13 @@ from jinja2 import Template
 def serialize_fp32(file, tensor):
     """writes one fp32 tensor to file that is open in wb mode"""
     d = tensor.detach().cpu().view(-1).to(torch.float32).numpy()
-    b = struct.pack(f"{len(d)}f", *d)
-    file.write(b)
+    file.write(d.astype("<f4", copy=False).tobytes())
 
 
 def serialize_int8(file, tensor):
     """writes one int8 tensor to file that is open in wb mode"""
-    d = tensor.detach().cpu().view(-1).numpy().astype(np.int8)
-    b = struct.pack(f"{len(d)}b", *d)
-    file.write(b)
+    d = tensor.detach().cpu().view(-1).numpy()
+    file.write(d.astype("<i1", copy=False).tobytes())
 
 
 def quantize_q80(w, group_size):
@@ -50,25 +48,22 @@ def quantize_q80(w, group_size):
     i.e. symmetric quantization into int8, range [-127,127]
     """
     assert w.numel() % group_size == 0
-    ori_shape = w.shape
-    w = w.float()  # convert to float32
-    w = w.reshape(-1, group_size)
-    # find the max in each group
-    wmax = torch.abs(w).max(dim=1).values
-    # calculate the scaling factor such that float = quant * scale
-    scale = wmax / 127.0
-    # scale into range [-127, 127]
-    quant = w / scale[:, None]
-    # round to nearest integer
-    int8val = torch.round(quant).to(torch.int8)
-    # dequantize by rescaling
-    fp32val = (int8val.float() * scale[:, None]).view(-1)
-    fp32valr = fp32val.reshape(-1, group_size)
-    # calculate the max error in each group
-    err = torch.abs(fp32valr - w).max(dim=1).values
-    # find the max error across all groups
-    maxerr = err.max().item()
-    return int8val, scale, maxerr
+    w = w.float().reshape(-1, group_size)  # convert to float32
+    int8_chunks = []
+    scale_chunks = []
+    maxerr = 0.0
+    # process groups in chunks to keep peak memory low on large vocabularies
+    groups_per_chunk = 4096
+    for start in range(0, w.shape[0], groups_per_chunk):
+        wc = w[start:start + groups_per_chunk]
+        wmax = torch.abs(wc).max(dim=1).values
+        scale = wmax / 127.0
+        quant = torch.round(wc / scale[:, None]).to(torch.int8)
+        dequantized = quant.float() * scale[:, None]
+        maxerr = max(maxerr, torch.abs(dequantized - wc).max().item())
+        int8_chunks.append(quant)
+        scale_chunks.append(scale)
+    return torch.cat(int8_chunks).view(-1), torch.cat(scale_chunks), maxerr
 
 
 def model_export(model, filepath, group_size=64):
@@ -311,8 +306,10 @@ def load_hf_model(model_path):
 
     print(config)
 
-    # create a new Transformer object and set weights
-    model = Transformer(config)
+    # create a new Transformer object and set weights; use the meta device so we
+    # don't allocate a second fp32 copy of all weights on low-memory machines
+    with torch.device("meta"):
+        model = Transformer(config)
 
     model.tok_embeddings.weight = nn.Parameter(hf_dict["model.embed_tokens.weight"])
     model.norm.weight = nn.Parameter(hf_dict["model.norm.weight"])

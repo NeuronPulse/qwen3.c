@@ -1,7 +1,7 @@
 ## qwen3.c
 
 <p align="center">
-  <img src="assets/qwen3_c.jpg" width="300" height="300" alt="Cute Llama">
+  <img src="assets/qwen3_c_nobg.png" width="220" height="220" alt="Cute Llama">
 </p>
 
 **Run inference for frontier models based on the Qwen3 architecture, like Qwen3-4B or DeepSeek-R1-0528-Qwen3-8B, on your local Linux/macOS/Windows machine. No complicated configuration
@@ -34,6 +34,8 @@ make openmp
 
 (To build without OpenMP, just run `make` without the `openmp` argument.)
 
+For `Qwen3-0.6B`, this build assumes the Q8_0 quantization group size of 64 produced by `export.py`, and looks up BPE tokens in a hash table rather than scanning the vocabulary. Together these keep the fixed cost per token low and make prompt encoding fast. If you export a checkpoint with a different group size, the runner will refuse to load it.
+
 ## Step 2: download and convert a model
 
 Install any needed Python dependencies for the HuggingFace export utility:
@@ -57,6 +59,8 @@ python export.py Qwen3-4B.bin Qwen/Qwen3-4B
 ```aiignore
 ./runq Qwen3-4B.bin
 ```
+
+(For `Qwen3-0.6B` on a machine with limited RAM, cap the context window so the KV cache fits, e.g. `./runq Qwen3-0.6B.bin -c 512`. The checkpoint itself allows 40960 tokens by default.)
 
 Fun things you can try asking:
 
